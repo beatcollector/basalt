@@ -68,6 +68,11 @@ public:
     uint32_t row_bytes() const;
     void close();
     bool is_open() const;
+    /// True when the reader is open in memory-backed (`open_ram`) mode.
+    bool is_ram_mode() const noexcept;
+    /// Lock-free, allocation-free, stats-free batch gather in RAM mode. Returns false when not in RAM mode or when
+    /// `n > 0` with a null pointer. Out-of-range rows (including a zero-row table) are zero-filled.
+    bool gather_ram(const uint32_t* rows, size_t n, void* out_raw) const noexcept;
     /// Bytes of the table `open_ram` reads from memory (0 in direct mode or when closed).
     uint64_t ram_bytes() const;
     /// Eager row-cache index and block-directory bytes, excluding lazily allocated row data.

@@ -632,6 +632,26 @@ void PleReader::close() {
 }
 
 bool PleReader::is_open() const { return impl_->ram_mode || impl_->file.is_open(); }
+bool PleReader::is_ram_mode() const noexcept { return impl_ != nullptr && impl_->ram_mode; }
+bool PleReader::gather_ram(const uint32_t* rows, size_t n, void* out_raw) const noexcept {
+    if (!is_ram_mode()) return false;
+    if (n == 0) return true;
+    if (rows == nullptr || out_raw == nullptr) return false;
+    const Impl& m = *impl_;
+    const uint32_t rb = m.row_bytes;
+    uint8_t* dst = static_cast<uint8_t*>(out_raw);
+    const uint8_t* const base = m.mapped_data;
+    const uint64_t n_rows = m.n_rows;
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t r = rows[i];
+        if (r < n_rows && base != nullptr) {
+            std::memcpy(dst + i * rb, base + (uint64_t) r * rb, rb);
+        } else {
+            std::memset(dst + i * rb, 0, rb);
+        }
+    }
+    return true;
+}
 uint32_t PleReader::row_bytes() const { return impl_->row_bytes; }
 uint64_t PleReader::ram_bytes() const { return impl_->ram_mode ? impl_->n_rows * (uint64_t) impl_->row_bytes : 0; }
 
@@ -662,12 +682,7 @@ void prefetch_mapped_rows(const uint8_t* base, uint64_t n_rows, uint32_t row_byt
 PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_raw) {
     Impl& m = *impl_;
     if (m.ram_mode) {
-        const uint32_t rb = m.row_bytes;
-        for (size_t i = 0; i < n; ++i) {
-            uint8_t* dst = out_raw + i * rb;
-            if (rows[i] >= m.n_rows) std::memset(dst, 0, rb);
-            else std::memcpy(dst, m.mapped_data + (uint64_t) rows[i] * rb, rb);
-        }
+        gather_ram(rows, n, out_raw);
         std::lock_guard<std::mutex> lk(m.mu);
         const uint32_t id = m.next_ticket++;
         if (m.next_ticket == 0) m.next_ticket = 1;

@@ -254,6 +254,42 @@ int run(const std::filesystem::path& dir, uint32_t rb) {
         CHECK(rd.collect(t, err), "after reopen: %s", err.c_str());
         rows_match(rows, out.data(), rb, "after reopen");
     }
+    // Lock-free 8-thread RAM gather stress test: zero races, exact bytes, untouched stats.
+    {
+        const uint32_t ram_rows = 4096;
+        std::vector<uint8_t> table((size_t) ram_rows * rb);
+        for (uint32_t i = 0; i < ram_rows; ++i) expected_row(i, rb, table.data() + (size_t) i * rb);
+        ng::PleReader rd;
+        std::string err;
+        CHECK(rd.open_ram(table.data(), ram_rows, err, rb), "open_ram: %s", err.c_str());
+        CHECK(rd.is_ram_mode(), "expected is_ram_mode() == true");
+        const ng::ReaderStats st0 = rd.snapshot();
+        std::atomic<int> bad{0};
+        std::vector<std::thread> ts;
+        for (int w = 0; w < 8; ++w) {
+            ts.emplace_back([&, w] {
+                std::mt19937_64 trng(5000u + (uint64_t) w * 199u + rb);
+                std::vector<uint32_t> q(64);
+                std::vector<uint8_t> got(q.size() * rb, 0xEE);
+                std::vector<uint8_t> want(rb);
+                for (int it = 0; it < 200; ++it) {
+                    for (size_t i = 0; i < q.size(); ++i)
+                        q[i] = (i % 9 == 0) ? (ram_rows + (uint32_t) i) : (uint32_t) (trng() % ram_rows);
+                    if (!rd.gather_ram(q.data(), q.size(), got.data())) { ++bad; return; }
+                    for (size_t i = 0; i < q.size(); ++i) {
+                        if (q[i] >= ram_rows) std::memset(want.data(), 0, rb);
+                        else expected_row(q[i], rb, want.data());
+                        if (std::memcmp(want.data(), got.data() + i * rb, rb) != 0) { ++bad; return; }
+                    }
+                }
+            });
+        }
+        for (auto& t : ts) t.join();
+        CHECK(bad.load() == 0, "8-thread gather_ram failed (%d errors)", bad.load());
+        const ng::ReaderStats st1 = rd.snapshot();
+        CHECK(st1.requests == st0.requests && st1.reads == st0.reads && st1.bytes == st0.bytes,
+              "gather_ram mutated stats");
+    }
     std::filesystem::remove(path);
     std::printf("ple_reader concurrency (row_bytes=%u): %llu tickets, %s\n", rb, (unsigned long long) total,
                 g_fail ? "FAILED" : "OK");

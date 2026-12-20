@@ -100,6 +100,8 @@ void test_row_size(const std::filesystem::path& dir, uint32_t rb) {
     std::string err;
     CHECK(rd.open(spath, kHeader, n_rows, 16, 256, err, rb), "rb=%u: direct open: %s", rb, err.c_str());
     CHECK(rd.is_open(), "rb=%u: direct is_open", rb);
+    CHECK(!rd.is_ram_mode(), "rb=%u: direct !is_ram_mode", rb);
+    CHECK(!rd.gather_ram(nullptr, 0, nullptr), "rb=%u: direct gather_ram must return false", rb);
     CHECK(rd.ram_bytes() == 0, "rb=%u: direct ram_bytes == 0", rb);
     std::vector<uint8_t> direct_bytes;
     check_batch(rd, probe, n_rows, rb, &direct_bytes, "direct");
@@ -115,9 +117,53 @@ void test_row_size(const std::filesystem::path& dir, uint32_t rb) {
     {
         CHECK(rd.open_ram(table.data(), n_rows, err, rb), "rb=%u: open_ram: %s", rb, err.c_str());
         CHECK(rd.is_open(), "rb=%u: is_open", rb);
+        CHECK(rd.is_ram_mode(), "rb=%u: is_ram_mode", rb);
         CHECK(rd.row_bytes() == rb, "rb=%u: row_bytes", rb);
         CHECK(rd.ram_bytes() == expected_bytes, "rb=%u: ram_bytes=%llu want=%llu", rb,
               (unsigned long long) rd.ram_bytes(), (unsigned long long) expected_bytes);
+
+        // Lock-free gather_ram: null safety, parity with issue()+collect(), and zero stats mutations.
+        CHECK(rd.gather_ram(nullptr, 0, nullptr), "rb=%u: gather_ram n==0 with nulls", rb);
+        std::vector<uint8_t> gather_out(probe.size() * rb, 0xEE);
+        CHECK(!rd.gather_ram(nullptr, 1, gather_out.data()), "rb=%u: gather_ram null rows must fail", rb);
+        CHECK(!rd.gather_ram(probe.data(), 1, nullptr), "rb=%u: gather_ram null out must fail", rb);
+        const ng::ReaderStats st_before = rd.snapshot();
+        CHECK(rd.gather_ram(probe.data(), probe.size(), gather_out.data()), "rb=%u: gather_ram failed", rb);
+        CHECK(gather_out == direct_bytes, "rb=%u: gather_ram differs from Direct bytes", rb);
+        const ng::ReaderStats st_after = rd.snapshot();
+        CHECK(st_after.requests == st_before.requests && st_after.reads == st_before.reads &&
+                  st_after.bytes == st_before.bytes,
+              "rb=%u: gather_ram must not mutate stats", rb);
+
+        // 8-thread concurrent lock-free gather_ram stress test.
+        {
+            std::atomic<int> gbad{0};
+            std::vector<std::thread> gthreads;
+            for (int t = 0; t < 8; ++t) {
+                gthreads.emplace_back([&, t] {
+                    std::mt19937 trng(2000u + (uint32_t) t * 131u + rb);
+                    std::vector<uint32_t> batch(32);
+                    std::vector<uint8_t> buf(batch.size() * rb, 0xDD);
+                    std::vector<uint8_t> want(rb);
+                    for (int iter = 0; iter < 100; ++iter) {
+                        for (size_t i = 0; i < batch.size(); ++i)
+                            batch[i] = (i % 7 == 0) ? (n_rows + (uint32_t) i) : (trng() % n_rows);
+                        if (!rd.gather_ram(batch.data(), batch.size(), buf.data())) { ++gbad; return; }
+                        for (size_t i = 0; i < batch.size(); ++i) {
+                            if (batch[i] >= n_rows) std::memset(want.data(), 0, rb);
+                            else expected_row(batch[i], rb, want.data());
+                            if (std::memcmp(want.data(), &buf[i * rb], rb) != 0) { ++gbad; return; }
+                        }
+                    }
+                });
+            }
+            for (auto& th : gthreads) th.join();
+            CHECK(gbad.load() == 0, "rb=%u: concurrent gather_ram had %d failures", rb, gbad.load());
+            const ng::ReaderStats st_end = rd.snapshot();
+            CHECK(st_end.requests == st_before.requests && st_end.reads == st_before.reads &&
+                      st_end.bytes == st_before.bytes,
+                  "rb=%u: concurrent gather_ram must not mutate stats", rb);
+        }
 
         // Keep-alive calls are safe no-ops in RAM mode.
         rd.set_keepalive(40.0, 60.0);
@@ -176,6 +222,7 @@ void test_row_size(const std::filesystem::path& dir, uint32_t rb) {
 
     // Reopen in Direct mode directly from RAM mode without explicit close().
     CHECK(rd.open(spath, kHeader, n_rows, 8, 64, err, rb), "rb=%u: direct reopen: %s", rb, err.c_str());
+    CHECK(!rd.is_ram_mode(), "rb=%u: direct reopen !is_ram_mode", rb);
     CHECK(rd.ram_bytes() == 0, "rb=%u: direct reopen state", rb);
     CHECK(rd.cache_capacity() == 64, "rb=%u: direct cache capacity", rb);
     check_batch(rd, probe, n_rows, rb, nullptr, "direct reopen");
@@ -187,7 +234,7 @@ void test_row_size(const std::filesystem::path& dir, uint32_t rb) {
     CHECK(rd.snapshot().cache_hits == 0 && rd.snapshot().reads == 2, "rb=%u: disabled cache must read twice", rb);
 
     rd.close();
-    CHECK(!rd.is_open() && rd.ram_bytes() == 0, "rb=%u: closed state", rb);
+    CHECK(!rd.is_open() && !rd.is_ram_mode() && rd.ram_bytes() == 0, "rb=%u: closed state", rb);
 }
 
 void test_errors() {
@@ -204,9 +251,12 @@ void test_errors() {
     CHECK(!rd.is_open() && rd.ram_bytes() == 0, "failed open leaves reader closed");
     // a table of no rows reads every row as zeros
     CHECK(rd.open_ram(nullptr, 0, err, 96), "zero-row: open_ram: %s", err.c_str());
-    CHECK(rd.is_open() && rd.ram_bytes() == 0, "zero-row: state");
+    CHECK(rd.is_open() && rd.is_ram_mode() && rd.ram_bytes() == 0, "zero-row: state");
     std::vector<uint32_t> zrows = {0, 1, 99};
     std::vector<uint8_t> zout(zrows.size() * 96, 0xAA);
+    CHECK(rd.gather_ram(zrows.data(), zrows.size(), zout.data()), "zero-row: gather_ram failed");
+    for (uint8_t b : zout) CHECK(b == 0, "zero-row: gather_ram out-of-range row must read as zeros");
+    std::fill(zout.begin(), zout.end(), 0xAA);
     const auto tk = rd.issue(zrows.data(), zrows.size(), zout.data());
     CHECK(rd.collect(tk, err), "zero-row: collect: %s", err.c_str());
     for (uint8_t b : zout) CHECK(b == 0, "zero-row: an out-of-range row must read as zeros");
